@@ -1,6 +1,6 @@
 from django.contrib.auth.models import User
 from django.core.cache import cache
-from django.db.models import Count, F, IntegerField, OuterRef, Subquery, Sum, Value
+from django.db.models import Count, F, IntegerField, OuterRef, Subquery, Sum, Value,Q
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework import permissions, serializers
@@ -165,7 +165,7 @@ class PublicLandingStatsView(APIView):
 
 class ContributorDashboardView(APIView):
     """
-    API view for Contributor Dashboard stats.
+    Optimized API view for Contributor Dashboard stats.
     Accessible to any authenticated user.
     """
     permission_classes = [permissions.IsAuthenticated]
@@ -176,107 +176,74 @@ class ContributorDashboardView(APIView):
         data = cache.get(cache_key)
 
         if data is None:
-            # 1. Personal stats
+            # 1. Personal stats (Optimized with Annotate)
+            personal_data = User.objects.filter(id=user.id).annotate(
+                lesson_xp=Sum('lessonprogress__score', filter=Q(lessonprogress__completed=True)),
+                issues_xp=Sum('assigned_issues__points', filter=Q(assigned_issues__status=Issue.Status.SOLVED))
+            ).values('lesson_xp', 'issues_xp').first() or {'lesson_xp': 0, 'issues_xp': 0}
+
+            lesson_xp = personal_data['lesson_xp'] or 0
+            issues_xp = personal_data['issues_xp'] or 0
+            
             issues_solved = Issue.objects.filter(assigned_to=user, status=Issue.Status.SOLVED).count()
             prs_merged = PullRequest.objects.filter(user=user, status=PullRequest.Status.MERGED).count()
-            
-            lesson_xp = LessonProgress.objects.filter(user=user, completed=True).aggregate(
-                total=Sum("score")
-            )["total"] or 0
-            issues_xp = Issue.objects.filter(assigned_to=user, status=Issue.Status.SOLVED).aggregate(
-                total=Sum("points")
-            )["total"] or 0
-            total_xp = lesson_xp + issues_xp
 
-            # Calculate streak based on unique days of activity (attempts or completed lessons)
-            activity_days = set()
-            attempts = ExerciseAttempt.objects.filter(user=user).values_list("created_at", flat=True)
-            for dt in attempts:
-                activity_days.add(timezone.localdate(dt))
-            progress_entries = LessonProgress.objects.filter(user=user).values_list("updated_at", flat=True)
-            for dt in progress_entries:
-                activity_days.add(timezone.localdate(dt))
-            
-            streak_days = len(activity_days)
+            # Rank: Annotate all users with XP once in the database
+            all_users_ranked = User.objects.filter(is_staff=False).annotate(
+                total_xp=Coalesce(Sum('lessonprogress__score', filter=Q(lessonprogress__completed=True)), 0) + 
+                          Coalesce(Sum('assigned_issues__points', filter=Q(assigned_issues__status=Issue.Status.SOLVED)), 0)
+            ).order_by('-total_xp')
 
-            # Determine Rank based on user XP vs others
-            all_users = User.objects.filter(is_staff=False)
-            user_ranks = []
-            for u in all_users:
-                u_lxp = LessonProgress.objects.filter(user=u, completed=True).aggregate(Sum("score"))["score__sum"] or 0
-                u_ixp = Issue.objects.filter(assigned_to=u, status=Issue.Status.SOLVED).aggregate(Sum("points"))["points__sum"] or 0
-                user_ranks.append((u.id, u_lxp + u_ixp))
-            
-            user_ranks.sort(key=lambda x: x[1], reverse=True)
             rank = 1
-            for index, (uid, u_xp) in enumerate(user_ranks):
-                if uid == user.id:
+            for index, u in enumerate(all_users_ranked):
+                if u.id == user.id:
                     rank = index + 1
                     break
 
+            # Streak Calculation
+            activity_days = set()
+            attempts = ExerciseAttempt.objects.filter(user=user).values_list("created_at", flat=True)
+            for dt in attempts: activity_days.add(timezone.localdate(dt))
+            progress_entries = LessonProgress.objects.filter(user=user).values_list("updated_at", flat=True)
+            for dt in progress_entries: activity_days.add(timezone.localdate(dt))
+            
             personal_stats = {
                 "issues_solved": issues_solved,
                 "prs_merged": prs_merged,
-                "total_xp": total_xp,
-                "streak_days": streak_days,
+                "total_xp": lesson_xp + issues_xp,
+                "streak_days": len(activity_days),
                 "rank": rank,
             }
 
-            # 2. Assigned Issues (Open or In Progress)
-            assigned_issues_qs = Issue.objects.filter(
+            # 2. Assigned Issues (Optimized)
+            assigned_issues = list(Issue.objects.filter(
                 assigned_to=user
-            ).exclude(
-                status=Issue.Status.SOLVED
-            ).order_by("-created_at")
+            ).exclude(status=Issue.Status.SOLVED).values(
+                "id", "title", "description", "status", "points", "created_at"
+            ))
 
-            assigned_issues = []
-            for issue in assigned_issues_qs:
-                assigned_issues.append({
-                    "id": issue.id,
-                    "title": issue.title,
-                    "description": issue.description,
-                    "status": issue.status,
-                    "points": issue.points,
-                    "created_at": issue.created_at.isoformat(),
-                })
-
-            # 3. Recent PRs
-            recent_prs_qs = PullRequest.objects.filter(
+            # 3. Recent PRs (Optimized)
+            recent_prs = list(PullRequest.objects.filter(
                 user=user
-            ).select_related("issue").order_by("-created_at")[:10]
+            ).select_related("issue").values(
+                "id", "title", "status", "created_at", "merged_at", issue_title=F("issue__title")
+            ).order_by("-created_at")[:10])
 
-            recent_prs = []
-            for pr in recent_prs_qs:
-                recent_prs.append({
-                    "id": pr.id,
-                    "title": pr.title,
-                    "status": pr.status,
-                    "issue_title": pr.issue.title if pr.issue else "No Issue Link",
-                    "created_at": pr.created_at.isoformat(),
-                    "merged_at": pr.merged_at.isoformat() if pr.merged_at else None,
-                })
-
-            # 4. Progress tracker
+            # 4. Progress tracker (Optimized)
             completed_lessons = LessonProgress.objects.filter(user=user, completed=True).count()
             total_lessons = Lesson.objects.count()
-            completion_percentage = (
-                int((completed_lessons / total_lessons) * 100) if total_lessons > 0 else 0
-            )
-
-            progress_tracker = {
-                "completed_lessons": completed_lessons,
-                "total_lessons": total_lessons,
-                "completion_percentage": completion_percentage,
-            }
-
+            
             data = {
                 "personal_stats": personal_stats,
                 "assigned_issues": assigned_issues,
                 "recent_prs": recent_prs,
-                "progress_tracker": progress_tracker,
+                "progress_tracker": {
+                    "completed_lessons": completed_lessons,
+                    "total_lessons": total_lessons,
+                    "completion_percentage": int((completed_lessons / total_lessons) * 100) if total_lessons > 0 else 0,
+                },
             }
 
-            # Cache for 5 minutes
             cache.set(cache_key, data, 300)
 
         return Response(data)
